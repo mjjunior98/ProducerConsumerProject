@@ -1,0 +1,209 @@
+import os
+import random
+import string
+import threading
+import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from typing import List, Tuple
+
+# Shared directory for XML files
+SHARED_DIR = "shared_xml"
+os.makedirs(SHARED_DIR, exist_ok=True)
+
+# Buffer settings
+BUFFER_MAX_SIZE = 10
+buffer: List[int] = []
+
+# Semaphores and mutex
+empty = threading.Semaphore(BUFFER_MAX_SIZE)  # counts available slots
+full = threading.Semaphore(0)                 # counts available items
+mutex = threading.Lock()                      # mutual exclusion for buffer access
+
+
+@dataclass
+class ITStudent:
+    name: str
+    student_id: str  # 8 digits
+    programme: str
+    courses: List[Tuple[str, int]] = field(default_factory=list)
+
+    @property
+    def average(self) -> float:
+        if not self.courses:
+            return 0.0
+        return sum(mark for _, mark in self.courses) / len(self.courses)
+
+    @property
+    def passed(self) -> bool:
+        return self.average >= 50.0
+
+    def to_xml(self) -> ET.Element:
+        root = ET.Element("ITStudent")
+        ET.SubElement(root, "Name").text = self.name
+        ET.SubElement(root, "StudentID").text = self.student_id
+        ET.SubElement(root, "Programme").text = self.programme
+        courses_el = ET.SubElement(root, "Courses")
+        for course_name, mark in self.courses:
+            course_el = ET.SubElement(courses_el, "Course")
+            ET.SubElement(course_el, "Title").text = course_name
+            ET.SubElement(course_el, "Mark").text = str(mark)
+        return root
+
+    @staticmethod
+    def from_xml(root: ET.Element) -> "ITStudent":
+        name = root.findtext("Name", default="")
+        student_id = root.findtext("StudentID", default="")
+        programme = root.findtext("Programme", default="")
+        courses_el = root.find("Courses")
+        courses: List[Tuple[str, int]] = []
+        if courses_el is not None:
+            for c in courses_el.findall("Course"):
+                title = c.findtext("Title", default="Unknown Course")
+                mark_text = c.findtext("Mark", default="0")
+                try:
+                    mark = int(mark_text)
+                except ValueError:
+                    mark = 0
+                courses.append((title, mark))
+        return ITStudent(name=name, student_id=student_id, programme=programme, courses=courses)
+
+
+# Random data generation helpers
+FIRST_NAMES = ["Thandi", "Sipho", "Nandi", "Sibusiso", "Nomsa", "Ayanda", "Mandla", "Zanele", "Bongani", "Lindiwe"]
+LAST_NAMES = ["Dlamini", "Mthethwa", "Ngcobo", "Nkosi", "Shabalala", "Mkhize", "Khumalo", "Zulu", "Vilakati", "Simelane"]
+PROGRAMMES = ["BSc Computer Science", "BSc Information Systems", "Diploma in IT", "BSc Software Engineering"]
+
+COURSE_POOL = [
+    "Programming I",
+    "Data Structures",
+    "Databases",
+    "Operating Systems",
+    "Computer Networks",
+    "Software Engineering",
+    "Web Development",
+    "Discrete Mathematics",
+    "Computer Architecture",
+    "Human-Computer Interaction",
+]
+
+def random_student() -> ITStudent:
+    # Name
+    name = f"{random.choice(FIRST_NAMES)} {random.choice(LAST_NAMES)}"
+    # 8-digit ID
+    student_id = "".join(random.choices(string.digits, k=8))
+    # Programme
+    programme = random.choice(PROGRAMMES)
+    # Courses and marks (choose 4–6 unique courses)
+    num_courses = random.randint(4, 6)
+    chosen_courses = random.sample(COURSE_POOL, k=num_courses)
+    courses = [(c, random.randint(0, 100)) for c in chosen_courses]
+    return ITStudent(name=name, student_id=student_id, programme=programme, courses=courses)
+
+
+def write_student_xml(student: ITStudent, index: int) -> str:
+    """
+    Writes the student data to XML with filename student{index}.xml in SHARED_DIR.
+    Returns full file path.
+    """
+    filename = f"student{index}.xml"
+    filepath = os.path.join(SHARED_DIR, filename)
+    root = student.to_xml()
+    tree = ET.ElementTree(root)
+    tree.write(filepath, encoding="utf-8", xml_declaration=True)
+    return filepath
+
+
+def read_student_xml(index: int) -> ITStudent:
+    """
+    Reads student{index}.xml from SHARED_DIR and returns an ITStudent object.
+    """
+    filename = f"student{index}.xml"
+    filepath = os.path.join(SHARED_DIR, filename)
+    tree = ET.parse(filepath)
+    root = tree.getroot()
+    return ITStudent.from_xml(root)
+
+
+def producer():
+    """
+    Produces up to BUFFER_MAX_SIZE students and inserts their indices into the buffer.
+    Adheres to buffer rules using semaphores and mutex.
+    """
+    for idx in range(1, BUFFER_MAX_SIZE + 1):
+        # Generate and write XML before touching buffer
+        student = random_student()
+        write_student_xml(student, idx)
+
+        # Wait for an empty slot, then insert into buffer
+        empty.acquire()
+        with mutex:
+            buffer.append(idx)
+            # Optional slight delay to simulate production
+        full.release()
+
+        # Optional: simulate variable production time
+        time.sleep(random.uniform(0.05, 0.2))
+
+
+def consumer():
+    """
+    Consumes items from buffer, unwraps XML into ITStudent, prints stats, and deletes the XML file.
+    Continues until it has consumed BUFFER_MAX_SIZE items.
+    """
+    consumed_count = 0
+    while consumed_count < BUFFER_MAX_SIZE:
+        # Wait for available item
+        full.acquire()
+        with mutex:
+            idx = buffer.pop(0)
+        empty.release()
+
+        # Read XML, reconstruct ITStudent
+        student = read_student_xml(idx)
+
+        # Compute and print required details
+        avg = student.average
+        status = "PASS" if student.passed else "FAIL"
+        print("=" * 60)
+        print(f"Student Name: {student.name}")
+        print(f"Student ID:   {student.student_id}")
+        print(f"Programme:    {student.programme}")
+        print("Courses and Marks:")
+        for title, mark in student.courses:
+            print(f"  - {title}: {mark}")
+        print(f"Average:      {avg:.2f}")
+        print(f"Result:       {status}")
+
+        # Delete XML file after consumption
+        filename = f"student{idx}.xml"
+        filepath = os.path.join(SHARED_DIR, filename)
+        try:
+            os.remove(filepath)
+        except FileNotFoundError:
+            # In case the file was already removed or missing
+            pass
+
+        consumed_count += 1
+
+        # Optional: simulate variable consumption time
+        time.sleep(random.uniform(0.05, 0.2))
+
+
+def main():
+    # Create and start producer and consumer threads
+    prod_thread = threading.Thread(target=producer, name="Producer")
+    cons_thread = threading.Thread(target=consumer, name="Consumer")
+
+    prod_thread.start()
+    cons_thread.start()
+
+    prod_thread.join()
+    cons_thread.join()
+
+    print("=" * 60)
+    print("All students processed. Buffer is empty and files are cleared.")
+
+
+if __name__ == "__main__":
+    main()
